@@ -1,12 +1,11 @@
-"""Telegram bot that transliterates forwarded or direct messages to Jyutping."""
+"""Telegram bot that transliterates forwarded or direct messages to Jyutping (webhook)."""
 
 from __future__ import annotations
 
 import asyncio
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
 import os
-import threading
+import secrets
 
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
@@ -21,24 +20,6 @@ logger = logging.getLogger("jyutping-bot")
 
 MAX_MESSAGE_CHARS = 3900
 HIGHLIGHT = ClusterHighlight(prefix="【", suffix="】")
-
-
-def _start_health_server() -> None:
-    """Bind 0.0.0.0:$PORT so Render Web Service health/port checks pass."""
-    port = int(os.environ.get("PORT", "10000"))
-
-    class HealthHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"ok")
-
-        def log_message(self, format: str, *args: object) -> None:
-            return
-
-    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    logger.info("Health server listening on 0.0.0.0:%s", port)
 
 
 def _extract_source_text(update: Update) -> str | None:
@@ -111,14 +92,36 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await msg.reply_text(chunk, parse_mode=None)
 
 
+def _required_env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise RuntimeError(f"Missing required environment variable: {name}")
+    return value
+
+
 def main() -> None:
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    if not token:
-        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN environment variable.")
+    token = _required_env("TELEGRAM_BOT_TOKEN")
+    port = int(os.environ.get("PORT", "10000"))
 
-    _start_health_server()
+    # Render automatically provides RENDER_EXTERNAL_URL (e.g. https://your-bot.onrender.com).
+    base_url = (
+        os.environ.get("WEBHOOK_URL")
+        or os.environ.get("RENDER_EXTERNAL_URL")
+        or ""
+    ).strip().rstrip("/")
+    if not base_url:
+        raise RuntimeError("Set WEBHOOK_URL or RENDER_EXTERNAL_URL for webhook mode.")
 
-    # Python 3.14+ no longer auto-creates a loop for asyncio.get_event_loop().
+    # Secret token must only contain A-Z, a-z, 0-9, _ and - (Telegram requirement).
+    webhook_secret = os.environ.get("WEBHOOK_SECRET", "").strip()
+    if not webhook_secret:
+        webhook_secret = secrets.token_urlsafe(32)
+        logger.warning("WEBHOOK_SECRET not set; generated an ephemeral secret for this run.")
+
+    url_path = "telegram/webhook"
+    webhook_url = f"{base_url}/{url_path}"
+
+    # Guard for Python 3.14+ event-loop rules.
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
@@ -127,8 +130,16 @@ def main() -> None:
     app.add_handler(CommandHandler("help", start_command))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, handle_message))
 
-    logger.info("Starting Jyutping bot polling loop...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    logger.info("Starting webhook server on 0.0.0.0:%s -> %s", port, webhook_url)
+    app.run_webhook(
+        listen="0.0.0.0",
+        port=port,
+        url_path=url_path,
+        webhook_url=webhook_url,
+        secret_token=webhook_secret,
+        drop_pending_updates=True,
+        allowed_updates=Update.ALL_TYPES,
+    )
 
 
 if __name__ == "__main__":
