@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
 import os
+import threading
+
 from telegram import Update
-from telegram.constants import ParseMode
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from transliterator import ClusterHighlight, transliterate_text
@@ -16,10 +19,26 @@ logging.basicConfig(
 )
 logger = logging.getLogger("jyutping-bot")
 
-# Telegram hard limit per message is 4096 UTF-16 code units; keep a safe margin.
 MAX_MESSAGE_CHARS = 3900
-
 HIGHLIGHT = ClusterHighlight(prefix="【", suffix="】")
+
+
+def _start_health_server() -> None:
+    """Bind 0.0.0.0:$PORT so Render Web Service health/port checks pass."""
+    port = int(os.environ.get("PORT", "10000"))
+
+    class HealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    logger.info("Health server listening on 0.0.0.0:%s", port)
 
 
 def _extract_source_text(update: Update) -> str | None:
@@ -27,8 +46,6 @@ def _extract_source_text(update: Update) -> str | None:
     msg = update.effective_message
     if msg is None:
         return None
-
-    # Covers text messages and captions on forwarded media if present.
     if msg.text:
         return msg.text
     if msg.caption:
@@ -81,7 +98,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if msg is None or chat is None:
         return
 
-    # Enforce private-only behavior so replies aren't leaked into group chats.
     if chat.type != "private":
         return
 
@@ -100,11 +116,15 @@ def main() -> None:
     if not token:
         raise RuntimeError("Missing TELEGRAM_BOT_TOKEN environment variable.")
 
-    app = Application.builder().token(token).build()
+    _start_health_server()
 
+    # Python 3.14+ no longer auto-creates a loop for asyncio.get_event_loop().
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("help", start_command))
-    # Handle all non-command text/caption messages in private chats (including forwards).
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, handle_message))
 
     logger.info("Starting Jyutping bot polling loop...")
