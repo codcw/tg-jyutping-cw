@@ -1,12 +1,15 @@
-"""Telegram bot that transliterates forwarded or direct messages to Jyutping (webhook)."""
+"""Telegram bot that transliterates messages to Jyutping and sends Cantonese TTS (webhook)."""
 
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import os
+import re
 import secrets
 
+import edge_tts
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -21,6 +24,14 @@ logger = logging.getLogger("jyutping-bot")
 MAX_MESSAGE_CHARS = 3900
 HIGHLIGHT = ClusterHighlight(prefix="【", suffix="】")
 
+# Native Hong Kong Cantonese voices:
+# Female: "zh-HK-HiuMaanNeural" or "zh-HK-HiuGaaiNeural"
+# Male:   "zh-HK-WanLungNeural"
+TTS_VOICE = os.environ.get("TTS_VOICE", "zh-HK-HiuMaanNeural")
+
+# Matches contiguous Chinese characters (and common CJK punctuation between them)
+CHINESE_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
+
 
 def _extract_source_text(update: Update) -> str | None:
     """Extract text from a normal message or forwarded message."""
@@ -32,6 +43,26 @@ def _extract_source_text(update: Update) -> str | None:
     if msg.caption:
         return msg.caption
     return None
+
+
+def _extract_chinese_for_tts(text: str) -> str:
+    """Pull out only the Chinese character segments, separated by a short pause."""
+    segments = CHINESE_RE.findall(text)
+    if not segments:
+        return ""
+    return "，".join(segments)
+
+
+async def _synthesize_cantonese_tts(text: str) -> io.BytesIO:
+    """Generate MP3 audio bytes in memory using edge-tts."""
+    communicate = edge_tts.Communicate(text, voice=TTS_VOICE)
+    audio_buffer = io.BytesIO()
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            audio_buffer.write(chunk["data"])
+    audio_buffer.seek(0)
+    audio_buffer.name = "cantonese.mp3"
+    return audio_buffer
 
 
 def _chunk_text(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
@@ -64,8 +95,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     help_text = (
         "Forward any message to this DM (or paste text here) and I will reply "
-        "with Cantonese Jyutping, keeping non-Chinese text intact and highlighting "
-        "each Chinese cluster with 【...】.\n\n"
+        "with Cantonese Jyutping, highlighting each Chinese cluster with 【...】, "
+        "plus a voice message reading the Chinese parts.\n\n"
         "Note: Replies are only private in DMs; group chats cannot hide bot replies "
         "from other members."
     )
@@ -73,7 +104,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Transliterate incoming DM messages (including forwarded messages)."""
+    """Transliterate incoming DM messages and reply with Cantonese TTS."""
     msg = update.effective_message
     chat = update.effective_chat
     if msg is None or chat is None:
@@ -87,9 +118,20 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await msg.reply_text("No text found in that message to transliterate.")
         return
 
+    # 1. Send Jyutping text reply
     converted = transliterate_text(source_text, highlight=HIGHLIGHT)
     for chunk in _chunk_text(converted):
         await msg.reply_text(chunk, parse_mode=None)
+
+    # 2. Send Cantonese TTS voice message for the Chinese parts only
+    chinese_text = _extract_chinese_for_tts(source_text)
+    if chinese_text:
+        try:
+            audio = await _synthesize_cantonese_tts(chinese_text)
+            await msg.reply_voice(voice=audio)
+        except Exception:
+            logger.exception("TTS generation failed")
+            await msg.reply_text("Couldn't generate the voice message right now.")
 
 
 def _required_env(name: str) -> str:
@@ -103,7 +145,6 @@ def main() -> None:
     token = _required_env("TELEGRAM_BOT_TOKEN")
     port = int(os.environ.get("PORT", "10000"))
 
-    # Render automatically provides RENDER_EXTERNAL_URL (e.g. https://your-bot.onrender.com).
     base_url = (
         os.environ.get("WEBHOOK_URL")
         or os.environ.get("RENDER_EXTERNAL_URL")
@@ -112,7 +153,6 @@ def main() -> None:
     if not base_url:
         raise RuntimeError("Set WEBHOOK_URL or RENDER_EXTERNAL_URL for webhook mode.")
 
-    # Secret token must only contain A-Z, a-z, 0-9, _ and - (Telegram requirement).
     webhook_secret = os.environ.get("WEBHOOK_SECRET", "").strip()
     if not webhook_secret:
         webhook_secret = secrets.token_urlsafe(32)
@@ -121,7 +161,6 @@ def main() -> None:
     url_path = "telegram/webhook"
     webhook_url = f"{base_url}/{url_path}"
 
-    # Guard for Python 3.14+ event-loop rules.
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
@@ -137,7 +176,7 @@ def main() -> None:
         url_path=url_path,
         webhook_url=webhook_url,
         secret_token=webhook_secret,
-        drop_pending_updates=True,
+        drop_pending_updates=False,
         allowed_updates=Update.ALL_TYPES,
     )
 
