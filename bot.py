@@ -10,6 +10,8 @@ import re
 import secrets
 
 import edge_tts
+from edge_tts.exceptions import NoAudioReceived
+from gtts import gTTS
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -24,12 +26,17 @@ logger = logging.getLogger("jyutping-bot")
 MAX_MESSAGE_CHARS = 3900
 HIGHLIGHT = ClusterHighlight(prefix="【", suffix="】")
 
-# Native Hong Kong Cantonese voices:
-# Female: "zh-HK-HiuMaanNeural" or "zh-HK-HiuGaaiNeural"
-# Male:   "zh-HK-WanLungNeural"
-TTS_VOICE = os.environ.get("TTS_VOICE", "zh-HK-HiuMaanNeural")
+# If TTS_VOICE is set in Render, it will be tried first, then the other HK voices.
+PRIMARY_VOICE = os.environ.get("TTS_VOICE", "zh-HK-HiuMaanNeural").strip()
+FALLBACK_VOICES = [
+    v
+    for v in (PRIMARY_VOICE, "zh-HK-HiuGaaiNeural", "zh-HK-WanLungNeural")
+    if v
+]
+# Deduplicate while preserving order
+TTS_VOICES = list(dict.fromkeys(FALLBACK_VOICES))
 
-# Matches contiguous Chinese characters (and common CJK punctuation between them)
+# Matches contiguous Chinese characters
 CHINESE_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
 
 
@@ -53,16 +60,48 @@ def _extract_chinese_for_tts(text: str) -> str:
     return "，".join(segments)
 
 
-async def _synthesize_cantonese_tts(text: str) -> io.BytesIO:
-    """Generate MP3 audio bytes in memory using edge-tts."""
-    communicate = edge_tts.Communicate(text, voice=TTS_VOICE)
+async def _synthesize_edge_tts(text: str, voice: str) -> io.BytesIO:
+    """Generate MP3 audio bytes using edge-tts with built-in retries."""
+    communicate = edge_tts.Communicate(
+        text,
+        voice=voice,
+        max_retries=2,
+        retry_delay=1.5,
+    )
     audio_buffer = io.BytesIO()
     async for chunk in communicate.stream():
         if chunk["type"] == "audio":
             audio_buffer.write(chunk["data"])
+    if audio_buffer.tell() == 0:
+        raise NoAudioReceived("edge-tts returned empty audio buffer")
     audio_buffer.seek(0)
     audio_buffer.name = "cantonese.mp3"
     return audio_buffer
+
+
+def _synthesize_gtts_sync(text: str) -> io.BytesIO:
+    """Fallback Cantonese TTS using Google Translate (gTTS)."""
+    audio_buffer = io.BytesIO()
+    tts = gTTS(text=text, lang="yue")
+    tts.write_to_fp(audio_buffer)
+    audio_buffer.seek(0)
+    audio_buffer.name = "cantonese.mp3"
+    return audio_buffer
+
+
+async def _synthesize_cantonese_tts(text: str) -> io.BytesIO:
+    """Try edge-tts HK voices first; fall back to gTTS (yue) if Microsoft drops Render's IP."""
+    last_err: Exception | None = None
+
+    for voice in TTS_VOICES:
+        try:
+            return await _synthesize_edge_tts(text, voice)
+        except Exception as err:
+            last_err = err
+            logger.warning("edge-tts voice %s failed (%s); trying next...", voice, type(err).__name__)
+
+    logger.warning("All edge-tts voices failed (%s); falling back to gTTS (yue).", last_err)
+    return await asyncio.to_thread(_synthesize_gtts_sync, text)
 
 
 def _chunk_text(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
