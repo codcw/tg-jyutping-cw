@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import io
 import logging
 import os
@@ -170,7 +171,8 @@ def main() -> None:
         await ptb_app.process_update(update)
         return Response(status_code=200)
 
-    async def on_startup() -> None:
+    @asynccontextmanager
+    async def lifespan(app: Starlette):
         await ptb_app.initialize()
         await ptb_app.bot.set_webhook(
             url=webhook_url,
@@ -180,18 +182,18 @@ def main() -> None:
         )
         await ptb_app.start()
         logger.info("Webhook active at %s", webhook_url)
-
-    async def on_shutdown() -> None:
-        await ptb_app.stop()
-        await ptb_app.shutdown()
+        try:
+            yield
+        finally:
+            await ptb_app.stop()
+            await ptb_app.shutdown()
 
     web_app = Starlette(
         routes=[
             Route("/", health, methods=["GET", "HEAD"]),
             Route("/telegram/webhook", telegram_webhook, methods=["POST"]),
         ],
-        on_startup=[on_startup],
-        on_shutdown=[on_shutdown],
+        lifespan=lifespan,
     )
 
     uvicorn.run(web_app, host="0.0.0.0", port=port, log_level="info")
